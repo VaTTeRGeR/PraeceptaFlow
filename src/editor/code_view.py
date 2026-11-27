@@ -1,12 +1,14 @@
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QTextCharFormat, QTextCursor, QTextFormat
-from PySide6.QtWidgets import QLabel, QPlainTextEdit, QTextEdit
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QTextEdit, QToolButton, QVBoxLayout, QWidget
 from pygments.lexers import get_lexer_for_filename
 from pygments.styles import get_style_by_name
 from pygments.util import ClassNotFound
 
-CONTEXT_LINES = 3  # lines kept above a section when the view scrolls to it
+from editor.source_map import MARKER
+
+CONTEXT_LINES = 3  # lines kept above a section taller than the view when it scrolls there
 _STYLE = get_style_by_name("default")
 
 
@@ -43,16 +45,46 @@ class CodeView(QPlainTextEdit):
         self._shown: list = []  # (path, lines) of what the document was built from
         self._file_blocks: list[tuple[int, int]] = []  # first and last block of each file's code
         self._file_names: list[str] = []  # shown path of each file, parallel to _file_blocks
-        # Path of the file at the top of the view, pinned above the text so it stays while scrolling.
-        self._header = QLabel(self)
+        self._markers: list[int] = []  # blocks of the tag comment lines
+        self._own: list[tuple[int, int]] = []  # sections of the highlighted node
+        self._current = 0  # index in _own of the section last scrolled to
+        # Strip pinned above the text: section buttons, below them the path of the file at the top of the view.
+        self._strip = QWidget(self)
+        layout = QVBoxLayout(self._strip)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        self._prev = self._tool_button("Prev", "Previous section of the selected box", lambda: self._step(-1))
+        self._next = self._tool_button("Next", "Next section of the selected box", lambda: self._step(1))
+        self._count = QLabel()  # "x of Y": the section last scrolled to and how many the box has
+        count_palette = self._count.palette()
+        count_palette.setColor(QPalette.ColorRole.WindowText, self._grey)
+        self._count.setPalette(count_palette)
+        self._hide = self._tool_button("Hide Markers", "Hide the tag comment lines", self._apply_markers)
+        self._hide.setCheckable(True)
+        self._hide.setChecked(True)
+        for widget in (self._prev, self._count, self._next, self._hide):
+            buttons.addWidget(widget)
+        buttons.addStretch(1)
+        self._header = QLabel()
         font = self.font()
         font.setBold(True)
         self._header.setFont(font)
-        self._header.setIndent(int(self.document().documentMargin()))
-        self._header.setFixedHeight(self._header.fontMetrics().lineSpacing() + 4)
-        self.setViewportMargins(0, self._header.height(), 0, 0)
+        layout.addWidget(self._header)
+        self._strip.setFixedHeight(self._hide.sizeHint().height() + self._header.fontMetrics().lineSpacing() + 4)
+        self.setViewportMargins(0, self._strip.height(), 0, 0)
         self.verticalScrollBar().valueChanged.connect(self._update_header)
         self._sections: list[tuple[int, int, str]] = []  # first and last block, tag; in document order
+        self._enable_steps()
+
+    def _tool_button(self, text: str, tip: str, slot) -> QToolButton:
+        button = QToolButton()
+        button.setText(text)
+        button.setToolTip(tip)
+        button.setAutoRaise(True)
+        button.clicked.connect(slot)
+        return button
 
     def set_files(self, root: Path, files: list[tuple[Path, list[str], list[tuple[str, int, int]]]]) -> None:
         """Show whole files as returned by source_map.scan; paths are shown relative to root.
@@ -65,7 +97,7 @@ class CodeView(QPlainTextEdit):
         self._shown = shown
         scroll = self.verticalScrollBar().value()
         self.clear()
-        self._file_blocks, self._file_names, self._sections = [], [], []
+        self._file_blocks, self._file_names, self._sections, self._markers, self._own = [], [], [], [], []
         cursor = QTextCursor(self.document())
 
         def add(pieces: list[tuple[str, QTextCharFormat]]) -> int:
@@ -100,17 +132,30 @@ class CodeView(QPlainTextEdit):
                     pieces += [(text, self._format(token)) for token, text in rows[number]]
                 block = add(pieces)
                 base = block if base is None else base
+                if MARKER.match(line):
+                    self._markers.append(block)
             self._file_blocks.append((base, base + len(lines) - 1))
             self._file_names.append(str(shown_path))
             self._sections += [(base + first, base + last, tag) for tag, first, last in sections]
         self.setExtraSelections([])
+        self._enable_steps()
+        self._apply_markers()
         self.verticalScrollBar().setValue(scroll)
+        self._update_header()
+
+    def _apply_markers(self) -> None:
+        """Hide or show the tag comment lines; block numbers stay, only the visual lines change."""
+        document = self.document()
+        for number in self._markers:
+            document.findBlockByNumber(number).setVisible(not self._hide.isChecked())
+        document.markContentsDirty(0, document.characterCount())
+        self.viewport().update()
         self._update_header()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         rect = self.contentsRect()
-        self._header.setGeometry(rect.left(), rect.top(), rect.width(), self._header.height())
+        self._strip.setGeometry(rect.left(), rect.top(), rect.width(), self._strip.height())
 
     def _update_header(self) -> None:
         """Show the path of the file the first visible line belongs to."""
@@ -123,12 +168,15 @@ class CodeView(QPlainTextEdit):
         self._header.setText(name)
 
     def highlight(self, node_id: str | None) -> None:
-        """Tint the code tagged for the node and grey the rest, and scroll to it unless it is in view.
+        """Tint the code tagged for the node and grey the rest, and scroll to its section nearest the view.
 
-        Without a node, or without code for it, the files are shown plainly.
+        A section already fully in view wins and nothing scrolls. Without a node, or without code
+        for it, the files are shown plainly.
         """
         own = [(first, last) for first, last, tag in self._sections if node_id and node_id.startswith(tag)]
+        self._own, self._current = own, 0
         if not own:
+            self._enable_steps()
             self.setExtraSelections([])
             return
         tint = QTextCharFormat()
@@ -147,10 +195,50 @@ class CodeView(QPlainTextEdit):
             if next_block <= last:
                 selections.append(self._selection(next_block, last, grey))
         self.setExtraSelections(selections)
-        start, end = own[0]
         bar = self.verticalScrollBar()
-        if not (bar.value() <= start and end < bar.value() + bar.pageStep()):
-            bar.setValue(max(start - CONTEXT_LINES, 0))
+        view_top, view_end = bar.value(), bar.value() + bar.pageStep()
+
+        def distance(index: int) -> tuple[int, bool]:
+            """Visual lines between the section and the view; ties go to a section fully in view."""
+            top, height = self._lines(*own[index])
+            gap = max(0, top - view_end, view_top - (top + height))
+            return gap, not (view_top <= top and top + height <= view_end)
+
+        self._current = min(range(len(own)), key=distance)
+        self._enable_steps()
+        self._reveal(*own[self._current], only_if_hidden=True)
+
+    def _enable_steps(self) -> None:
+        self._prev.setEnabled(bool(self._own))
+        self._next.setEnabled(bool(self._own))
+        self._count.setText(f"{self._current + 1} of {len(self._own)}" if self._own else "")
+
+    def _step(self, delta: int) -> None:
+        """Scroll to the previous or next section of the highlighted node, wrapping around."""
+        if self._own:
+            self._current = (self._current + delta) % len(self._own)
+            self._reveal(*self._own[self._current])
+            self._enable_steps()
+
+    def _reveal(self, first: int, last: int, only_if_hidden: bool = False) -> None:
+        """Centre blocks first..last in the view, or show their start if they are taller than it."""
+        top, height = self._lines(first, last)
+        bar = self.verticalScrollBar()
+        page = bar.pageStep()
+        if only_if_hidden and bar.value() <= top and top + height <= bar.value() + page:
+            return
+        if height <= page:
+            bar.setValue(max(top - (page - height) // 2, 0))
+        else:
+            bar.setValue(max(top - CONTEXT_LINES, 0))
+
+    def _lines(self, first: int, last: int) -> tuple[int, int]:
+        """First visual line and height in visual lines of blocks first..last."""
+        # The scroll bar counts visual lines, which differ from block numbers while markers are hidden.
+        document = self.document()
+        top = document.findBlockByNumber(first).firstLineNumber()
+        end = document.findBlockByNumber(last)
+        return top, end.firstLineNumber() + end.lineCount() - top
 
     def _selection(self, first: int, last: int, fmt: QTextCharFormat) -> QTextEdit.ExtraSelection:
         """Selection covering blocks first..last."""

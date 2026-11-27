@@ -47,6 +47,8 @@ A graph is made of typed boxes connected by edges. Right-click the canvas (or us
 | Project Note | A remark about the whole project. It cannot be connected. |
 | Decision | A step that branches (an if/else or switch): a header with what is decided and a row of cases beneath it. Edges leave from the cases. `+` adds a case, `-` removes one, dragging a case left or right reorders them. |
 | Group | A box that holds a canvas of its own. Double-click it to enter (double-click its title to rename), go back with the path at the top left or Alt+Up. In the program flow a group stands for the steps inside it. |
+| Project Folder | The folder Claude Code works in and the code pane shows; its title is the path (relative to the graph's folder, or absolute). Double-click it outside the title to pick the folder. Without one, it is the graph's folder. |
+| File Access | A tree of the project folder. Click the mark left of an entry to whitelist it (✓), again to blacklist it (✗), a third time to unmark it. Claude Code may not read or edit blacklisted entries; once anything is whitelisted, it may only use the whitelisted ones (the rest shows a grey ✗). A mark covers a folder's contents unless they have their own. Add Folder… gives it a folder outside the project. Drag the border to resize the box. |
 | Logical Group | A coloured background for the boxes lying on it. Drag its title strip to move it with those boxes, its border to resize it. The code of its steps is kept together in the generated source. |
 
 The graph is saved as `name.pfg` (JSON). More files appear beside it:
@@ -55,12 +57,14 @@ The graph is saved as `name.pfg` (JSON). More files appear beside it:
 - `name.notes`: how the last generation realized each note.
 - `name.issues`: the report of the last parity check. The next generation is told to fix what it lists, then removes it.
 
-The Source Generation menu runs Claude Code in the folder of the graph:
+The Source Generation menu runs Claude Code in the project folder (the folder of the graph unless a Project Folder box says otherwise):
 
-- **Generate Source Code** (Ctrl+G) writes source code for the description. Each step's code is marked with a tag comment, so selecting a box highlights its code in the pane on the right. A logical group has its own tag around its steps and the code that supports them, so selecting it highlights all of that.
+- **Generate Source Code** (Ctrl+G) writes source code for the description. Each step's code is marked with a tag comment, so selecting a box highlights its code in the pane on the right. A logical group has its own tag around its steps and the code that supports them, so selecting it highlights all of that. The tag comments are hidden in the pane (Hide Markers shows them), and Prev / Next above the code jump between the sections of the selected box.
 - **Check Parity** (Ctrl+Shift+G) compares the source code with the description without changing anything, and marks each box as matching, mismatching or unimplemented. The marks are stored in `name.issues`; a box loses its mark when its step is changed afterwards.
 
-The model and effort level for both commands are chosen in the same menu.
+The model and effort level for these commands are chosen in the same menu.
+
+**File > Import Project...** goes the other way: pick the folder of an existing program, and Claude Code reads it (without changing anything) and saves the program flow it finds as `folder-name.pfg` in that folder, laid out and opened. The source code gets its tag comments on the first Generate Source Code.
 
 ## License
 

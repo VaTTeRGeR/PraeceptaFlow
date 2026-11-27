@@ -4,6 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QStandardPaths, QTimer, Signal
 
 from editor.instructions import INSTRUCTIONS
+from editor.items import NODE_KINDS, SETTING_KINDS
 
 GENERATE_PROMPT = (
     "Build the program described by the project description on stdin. When you are done, report one "
@@ -57,6 +58,75 @@ PARITY_SCHEMA = {
     },
     "required": ["steps"],
 }
+IMPORT_PROMPT = (
+    "This run builds nothing and has no project description: read the source code in the current directory "
+    "and describe the program it implements as a flow graph, using the kinds of the project description "
+    "format. Do not change any file. Every node, case and logical group has an id of your choice, unique "
+    "among all of them, and every node a type and a title. The types: `data_input` (where the program reads "
+    "data: arguments, files, user input, requests); `data_output` (what it writes or prints); `data_structure` "
+    "(a class, record or table it defines); `algorithm` (a step of computation); `decision` (an if/else chain "
+    "or switch: the title is what is decided, `cases` lists two or more branches in the order they are "
+    "evaluated, each with its own id and its condition or value as title, and the edges of a branch start at "
+    "the case id, never at the decision); `group` (a part of the program, such as a function or module, drawn "
+    "as one box with its steps inside: those steps name it in `group`, an edge only connects nodes of the same "
+    "group, so the flow enters and leaves a group through the group node); one `project_note` (what the "
+    "program is for, without edges); `tooling_note` (language, runtime, libraries and how the program is "
+    "run); `implementation_note` (how a step is done, where that matters, with an edge to that step). "
+    "Edges run in the order of execution, from a step to the steps that run next; a loop is an edge back to "
+    "an earlier step. A data_input has no incoming edges; a data_output has no outgoing edges except to the "
+    "data_input that reads its data back. `regions` are logical groups: related steps with the same group, "
+    "such as the steps of one class or module, listed by id under `members`, with a name as title. Keep "
+    "every line of a title under 40 characters: a short first line that names the step, details on further "
+    "lines. Cover the whole program at the level of its main steps, not every statement."
+)
+# The outline of an existing program; importer.graph_from_outline lays it out as a flow graph.
+IMPORT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "type": {"type": "string", "enum": [key for key, kind in NODE_KINDS.items() if kind.insert and key not in SETTING_KINDS]},
+                    "title": {"type": "string"},
+                    "group": {"type": "string"},
+                    "cases": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}, "title": {"type": "string"}},
+                            "required": ["id", "title"],
+                        },
+                    },
+                },
+                "required": ["id", "type", "title"],
+            },
+        },
+        "edges": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"source": {"type": "string"}, "target": {"type": "string"}},
+                "required": ["source", "target"],
+            },
+        },
+        "regions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "members": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["id", "title", "members"],
+            },
+        },
+    },
+    "required": ["nodes", "edges"],
+}
 # The instructions forbid running commands; denying the shell tools holds whatever the user's settings allow.
 GENERATE_ARGS = [
     "--permission-mode", "acceptEdits",
@@ -68,6 +138,32 @@ PARITY_ARGS = [
     "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell",
     "--json-schema", json.dumps(PARITY_SCHEMA),
 ]
+IMPORT_ARGS = [
+    "--allowedTools", "Read,Glob,Grep",
+    "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell",
+    "--json-schema", json.dumps(IMPORT_SCHEMA),
+]
+
+
+def permission_path(path: Path) -> str:
+    """An absolute path as Claude Code's permission rules write it: //c/x/y for C:\\x\\y, //home/x for /home/x."""
+    posix = path.as_posix()
+    if path.drive:
+        posix = "/" + path.drive[0].lower() + posix[len(path.drive):]
+    return "/" + posix
+
+
+def access_args(blocked: list[tuple[Path, bool]], extra: list[Path]) -> list[str]:
+    """--add-dir for the extra folders and, as settings, Read and Edit deny rules for what is blocked.
+
+    Deny rules go in --settings JSON: --disallowedTools splits its values on commas and spaces, which paths contain.
+    shortcut: glob characters ([, *, ?) in a file name are not escaped, escape them if such names turn up.
+    """
+    args = [arg for folder in extra for arg in ("--add-dir", str(folder))]
+    rules = [
+        f"{tool}({permission_path(path)}{'/**' if is_dir else ''})" for path, is_dir in blocked for tool in ("Read", "Edit")
+    ]
+    return args + (["--settings", json.dumps({"permissions": {"deny": rules}})] if rules else [])
 
 
 SETUP_TIMEOUT_MS = 30_000

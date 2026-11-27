@@ -1,8 +1,10 @@
 import math
+import os
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -13,7 +15,22 @@ from PySide6.QtGui import (
     QPolygonF,
     QTextCursor,
 )
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsTextItem
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QGraphicsItem,
+    QGraphicsObject,
+    QGraphicsPathItem,
+    QGraphicsProxyWidget,
+    QGraphicsTextItem,
+    QHBoxLayout,
+    QHeaderView,
+    QPushButton,
+    QStyle,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 TEXT_COLOR = QColor("#1f2933")
 NODE_FILL = QColor("#f4f8fd")  # edge handles sit outside the boxes on this
@@ -53,9 +70,15 @@ NODE_KINDS = {
     "decision": NodeKind("Decision", "#c2255c", outgoing=False),
     "case": NodeKind("Case", "#c2255c", incoming=False, insert=False),
     "group": NodeKind("Group", "#1864ab"),  # holds a sub-canvas: the nodes whose group it is
+    # Settings of the claude runs, not part of the program. The title of a project folder is its path.
+    "project_folder": NodeKind("Project Folder", "#343a40", outgoing=False, incoming=False),
+    "file_access": NodeKind("File Access", "#495057", outgoing=False, incoming=False),
 }
 DEFAULT_KIND = "algorithm"  # for files written before boxes had a type
 GROUP_KIND = "group"
+FOLDER_KIND = "project_folder"
+ACCESS_KIND = "file_access"
+SETTING_KINDS = (FOLDER_KIND, ACCESS_KIND)
 
 # The verdicts of a parity check (PARITY_SCHEMA in claude_runner.py): the badge's mark and colour.
 PARITY_MARKS = {
@@ -86,11 +109,17 @@ class EditableText(QGraphicsTextItem):
     def __init__(self, text: str, parent: QGraphicsItem | None = None):
         super().__init__(text, parent)
         self.setDefaultTextColor(TEXT_COLOR)
+        # Hinting rounds glyph advances to whole pixels at 100 %, which the view's zoom then magnifies.
+        font = self.font()
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        self.setFont(font)
         self._text_before_edit = text
         option = self.document().defaultTextOption()
         option.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.document().setDefaultTextOption(option)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        # Paste and drop insert plain text: QGraphicsTextItem has no setter, its text control has the property.
+        self.findChild(QObject).setProperty("acceptRichText", False)
 
     def is_editing(self) -> bool:
         return self.textInteractionFlags() != Qt.TextInteractionFlag.NoTextInteraction
@@ -145,6 +174,7 @@ class NodeItem(QGraphicsObject):
     PARITY_RADIUS = 9.0  # the parity badge is a circle centred on the top right corner
 
     cases = ()  # only a DecisionItem has any
+    resizing = False  # only a FileAccessItem can be resized
     # Only a CaseItem has one. Not parentItem(): on an item without parent that call makes PySide forget that
     # the scene owns the item, which is then deleted with its last Python reference.
     decision = None
@@ -232,6 +262,7 @@ class NodeItem(QGraphicsObject):
         font = QFont()
         font.setPixelSize(self.KIND_LABEL_PIXEL_SIZE)
         font.setBold(True)
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         return font
 
     def _kind_label_rect(self) -> QRectF:
@@ -379,12 +410,33 @@ class NodeItem(QGraphicsObject):
         return super().itemChange(change, value)
 
     def mouseDoubleClickEvent(self, event) -> None:
-        # A group is entered; only a double-click on its title renames it.
-        if self.kind_key == GROUP_KIND and not self._title.contains(self._title.mapFromItem(self, event.pos())):
+        # A group is entered and a project folder chosen; only a double-click on the title edits it.
+        on_title = self._title.contains(self._title.mapFromItem(self, event.pos()))
+        if self.kind_key == GROUP_KIND and not on_title:
             self.scene().enter_group(self)
+        elif self.kind_key == FOLDER_KIND and not on_title:
+            widget = event.widget()
+            QTimer.singleShot(0, lambda: self._choose_folder(widget))  # not inside the mouse event
         else:
             self._title.start_editing()
         event.accept()
+
+    def _choose_folder(self, parent) -> None:
+        """Let the user pick the project folder; the title becomes its path, relative to the graph's folder if inside."""
+        scene = self.scene()
+        if scene is None:
+            return
+        folder = QFileDialog.getExistingDirectory(parent, "Project folder", str(scene.project_root() or ""))
+        if not folder:
+            return
+        path = Path(folder)
+        try:
+            text = path.relative_to(scene.base_dir).as_posix() if scene.base_dir else str(path)
+        except ValueError:  # not below the graph's folder
+            text = str(path)
+        if text != self.title:
+            self._title.setPlainText(text)
+            scene.text_edited.emit()
 
     def to_dict(self) -> dict:
         data = {"id": self.id, "type": self.kind_key, "x": self.x(), "y": self.y(), "title": self.title}
@@ -402,6 +454,8 @@ class NodeItem(QGraphicsObject):
         item.setPos(float(data["x"]), float(data["y"]))
         if "cases" in data and isinstance(item, DecisionItem):
             item.set_cases([CaseItem(str(case["title"]), str(case["id"])) for case in data["cases"]])
+        if "access" in data and isinstance(item, FileAccessItem):
+            item.set_access(data["access"])
         return item
 
 
@@ -577,11 +631,349 @@ class DecisionItem(NodeItem):
         return {**super().to_dict(), "cases": [{"id": case.id, "title": case.title} for case in self.cases]}
 
 
+# Roles of the file tree's entries: their key in FileAccessItem.marks, their path on disk, folder or not.
+KEY_ROLE = Qt.ItemDataRole.UserRole
+PATH_ROLE = Qt.ItemDataRole.UserRole + 1
+DIR_ROLE = Qt.ItemDataRole.UserRole + 2
+# Listed but not opened: too big to show, and only ever allowed or blocked as a whole.
+_CLOSED_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv"}
+_MAX_TREE_ENTRIES = 2000
+# A click on an entry's mark goes on to the next one: unmarked, whitelisted, blacklisted, unmarked again.
+NEXT_MARK = {None: "allow", "allow": "deny", "deny": None}
+MARK_SYMBOLS = {"allow": ("✓", "#2f9e44"), "deny": ("✗", "#e03131")}
+INHERITED_COLOR = "#adb5bd"  # an unmarked entry that is blocked by the marks around it
+
+
+class _WheelProxy(QGraphicsProxyWidget):
+    """Keeps the wheel: a list scrolled to its end ignores it, and the view would scroll instead."""
+
+    def wheelEvent(self, event) -> None:
+        super().wheelEvent(event)
+        event.accept()
+
+
+class FileAccessItem(NodeItem):
+    """Which files the claude runs may read and edit: a tree of the project folder and of extra folders.
+
+    Each entry is unmarked, whitelisted (✓) or blacklisted (✗); a click on the mark column goes through the three.
+    An unmarked entry follows its folder; at the top, it is blocked if anything in that folder's tree is
+    whitelisted, else allowed. `marks` maps an entry's key to "allow" or "deny": its path relative to the project
+    folder in POSIX form ("" for the folder itself), or absolute in one of the extra `folders`, which the runs get
+    with --add-dir unless they are blocked as a whole. Dragging the border resizes the node.
+    """
+
+    TREE_SIZE = QSizeF(320, 240)
+    MIN_TREE_SIZE = QSizeF(200, 120)
+    _proxy: QGraphicsProxyWidget | None = None  # _resized runs before __init__ is through
+
+    def __init__(self, title: str = "File Access", node_id: str | None = None):
+        self.marks: dict[str, str] = {}
+        self.folders: list[str] = []
+        self.tree_size = QSizeF(self.TREE_SIZE)
+        self._tree_key = None  # the project folder and extra folders the tree was built from
+        self._resize: tuple[tuple[int, int], tuple[QPointF, QSizeF], QRectF] | None = None  # sides, geometry, box
+        super().__init__(title, node_id, ACCESS_KIND)
+        self._widget = QWidget()
+        layout = QVBoxLayout(self._widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        add, remove = QPushButton("Add Folder…"), QPushButton("Remove Folder")
+        add.setToolTip("Give the agent access to a folder outside the project folder")
+        add.clicked.connect(self._add_folder)
+        remove.setToolTip("Remove the selected extra folder")
+        remove.clicked.connect(self._remove_folder)
+        row.addStretch(1)
+        row.addWidget(add)
+        row.addWidget(remove)
+        layout.addLayout(row)
+        self._tree = QTreeWidget()
+        self._tree.setColumnCount(2)
+        self._tree.setTreePosition(1)  # the marks stand left of the branches, like check boxes
+        self._tree.setHeaderHidden(True)
+        self._tree.header().setStretchLastSection(True)
+        self._tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self._tree.setColumnWidth(0, 22)
+        self._tree.setToolTip(
+            "Click the mark left of an entry: ✓ whitelisted, ✗ blacklisted, again: unmarked.\n"
+            "An unmarked entry follows its folder. Once something in a folder tree is whitelisted,\n"
+            "its unmarked entries are blocked (grey ✗)."
+        )
+        self._tree.itemClicked.connect(self._clicked)
+        layout.addWidget(self._tree, 1)
+        self._proxy = _WheelProxy(self)
+        self._proxy.setWidget(self._widget)
+        self._resized()
+
+    def _resized(self) -> None:
+        """The title on top, the tree beneath it."""
+        if self._proxy is None:
+            return
+        tree = self.tree_size
+        size = QSizeF(
+            max(self.natural_size.width(), tree.width() + self._chrome().width()),
+            self.natural_size.height() + tree.height() + self.PADDING / 2,
+        )
+        if size != self._min_size:
+            self.set_min_size(size)  # lays out again, which comes back here
+            return
+        self._widget.setFixedSize(tree.toSize())
+        top = self._rect.top()
+        self._title.setY(top + (self.natural_size.height() - self._title.document().size().height()) / 2)
+        self._proxy.setPos(-tree.width() / 2, top + self.natural_size.height() - self.BORDER_WIDTH)
+
+    def _chrome(self) -> QSizeF:
+        """How much bigger than the tree the box is."""
+        return QSizeF(2 * (self.BORDER_WIDTH + self.PADDING), self.natural_size.height() + self.PADDING / 2)
+
+    def set_access(self, data: dict) -> None:
+        marks, folders = data.get("marks", {}), data.get("folders", [])
+        if (
+            not isinstance(marks, dict)
+            or not all(isinstance(k, str) and v in MARK_SYMBOLS for k, v in marks.items())
+            or not all(isinstance(folder, str) for folder in folders)
+        ):
+            raise ValueError("malformed file access")
+        self.marks, self.folders = dict(marks), list(folders)
+        if "size" in data:
+            width, height = data["size"]
+            self.set_geometry(self.pos(), QSizeF(float(width), float(height)))
+        self.refresh(force=True)
+
+    def to_dict(self) -> dict:
+        access = {"marks": dict(sorted(self.marks.items())), "folders": self.folders, "size": list(self.tree_size.toTuple())}
+        return {**super().to_dict(), "access": access}
+
+    # --- resizing: the border, like a logical group's ----------------------
+
+    @property
+    def resizing(self) -> bool:
+        return self._resize is not None
+
+    def geometry(self) -> tuple[QPointF, QSizeF]:
+        return self.pos(), QSizeF(self.tree_size)
+
+    def set_geometry(self, pos: QPointF, size: QSizeF) -> None:
+        self.tree_size = QSizeF(size).expandedTo(self.MIN_TREE_SIZE)
+        self._layout()
+        self.setPos(pos)
+
+    def _sides_at(self, pos: QPointF) -> tuple[int, int]:
+        """Which sides a point of the border resizes: -1 left or top, 1 right or bottom, 0 neither."""
+        rect, margin = self._rect, self.BORDER_WIDTH
+        return (
+            (pos.x() > rect.right() - margin) - (pos.x() < rect.left() + margin),
+            (pos.y() > rect.bottom() - margin) - (pos.y() < rect.top() + margin),
+        )
+
+    def hoverMoveEvent(self, event) -> None:
+        across, down = self._sides_at(event.pos())
+        if across and down:
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor if across == down else Qt.CursorShape.SizeBDiagCursor)
+        elif across or down:
+            self.setCursor(Qt.CursorShape.SizeHorCursor if across else Qt.CursorShape.SizeVerCursor)
+        else:
+            self.unsetCursor()
+        QGraphicsObject.hoverMoveEvent(self, event)
+
+    def mousePressEvent(self, event) -> None:
+        sides = self._sides_at(event.pos())
+        if event.button() == Qt.MouseButton.LeftButton and sides != (0, 0):
+            self.scene().clearSelection()
+            self.setSelected(True)
+            self._resize = (sides, self.geometry(), self.mapRectToScene(self._rect))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._resize is None:
+            super().mouseMoveEvent(event)
+            return
+        (across, down), _, box = self._resize
+        chrome = self._chrome()
+        least = QSizeF(self.MIN_TREE_SIZE.width() + chrome.width(), self.MIN_TREE_SIZE.height() + chrome.height())
+        left, top, right, bottom = box.left(), box.top(), box.right(), box.bottom()
+        pointer = event.scenePos()
+        if across < 0:
+            left = min(pointer.x(), right - least.width())
+        elif across > 0:
+            right = max(pointer.x(), left + least.width())
+        if down < 0:
+            top = min(pointer.y(), bottom - least.height())
+        elif down > 0:
+            bottom = max(pointer.y(), top + least.height())
+        # The position is the centre; the side opposite the dragged one stays where it was.
+        self.set_geometry(
+            QPointF((left + right) / 2, (top + bottom) / 2),
+            QSizeF(right - left - chrome.width(), bottom - top - chrome.height()),
+        )
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._resize is None:
+            super().mouseReleaseEvent(event)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        old, self._resize = self._resize[1], None
+        if self.geometry() != old:
+            self.scene().resize_region(self, old, self.geometry(), "Resize File Access")
+
+    # --- the tree ----------------------------------------------------------
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged and value is not None:
+            self.refresh()
+        return super().itemChange(change, value)
+
+    def refresh(self, force: bool = False) -> None:
+        """Build the tree again if the project folder or the extra folders changed, or on force (files changed)."""
+        scene = self.scene()
+        if scene is None:
+            return
+        root = scene.project_root()
+        key = (root, tuple(self.folders))
+        if key == self._tree_key and not force:
+            return
+        self._tree_key = key
+        tree = self._tree
+        expanded = {item.data(0, KEY_ROLE) for item in self._items() if item.isExpanded()}
+        shown = {item.data(0, KEY_ROLE) for item in self._tops()}  # a top folder new to the tree starts expanded
+        scroll = tree.verticalScrollBar().value()
+        tree.clear()
+        self._budget = _MAX_TREE_ENTRIES
+        tops = [(root, f"{root.name or root} (project folder)", "")] if root else []
+        tops += [(Path(folder), folder, folder) for folder in self.folders]
+        for path, label, top_key in tops:
+            self._add_entry(tree, label, top_key, path, True, top=True)
+        for item in self._items():
+            entry = item.data(0, KEY_ROLE)
+            item.setExpanded(entry in expanded or (item.parent() is None and entry not in shown))
+        self._show_marks()
+        tree.verticalScrollBar().setValue(scroll)
+
+    def _add_entry(self, parent, label: str, key: str, path: Path, is_dir: bool, top=False) -> None:
+        item = QTreeWidgetItem(parent, ["", label])
+        item.setData(0, KEY_ROLE, key)
+        item.setData(0, PATH_ROLE, str(path))
+        item.setData(0, DIR_ROLE, is_dir)
+        item.setTextAlignment(0, Qt.AlignmentFlag.AlignCenter)
+        icon = QStyle.StandardPixmap.SP_DirIcon if is_dir else QStyle.StandardPixmap.SP_FileIcon
+        item.setIcon(1, self._tree.style().standardIcon(icon))
+        self._budget -= 1
+        # shortcut: stops opening folders after _MAX_TREE_ENTRIES entries (they stay markable as a whole), lazy-load if projects get big
+        if not is_dir or self._budget <= 0 or (path.name in _CLOSED_DIRS and not top):
+            return
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            child_key = f"{key}/{entry.name}" if key else entry.name
+            self._add_entry(item, entry.name, child_key, Path(entry.path), entry.is_dir(follow_symlinks=False))
+
+    def _items(self, item: QTreeWidgetItem | None = None):
+        """Every entry of the tree, or below item."""
+        parent = item or self._tree.invisibleRootItem()
+        for index in range(parent.childCount()):
+            child = parent.child(index)
+            yield child
+            yield from self._items(child)
+
+    def _tops(self) -> list[QTreeWidgetItem]:
+        return [self._tree.topLevelItem(index) for index in range(self._tree.topLevelItemCount())]
+
+    def _top_state(self, top: QTreeWidgetItem) -> str:
+        """What an unmarked top folder is: blocked once something in it is whitelisted."""
+        whitelisting = any(self.marks.get(item.data(0, KEY_ROLE)) == "allow" for item in [top, *self._items(top)])
+        return "deny" if whitelisting else "allow"
+
+    def _show_marks(self) -> None:
+        def show(item: QTreeWidgetItem, inherited: str) -> None:
+            mark = self.marks.get(item.data(0, KEY_ROLE))
+            font = item.font(0)
+            font.setBold(mark is not None)
+            item.setFont(0, font)
+            if mark is not None:
+                symbol, color = MARK_SYMBOLS[mark]
+            else:
+                symbol, color = ("✗", INHERITED_COLOR) if inherited == "deny" else ("", INHERITED_COLOR)
+            item.setText(0, symbol)
+            item.setForeground(0, QColor(color))
+            for index in range(item.childCount()):
+                show(item.child(index), mark or inherited)
+
+        for top in self._tops():
+            show(top, self._top_state(top))
+
+    def _clicked(self, item: QTreeWidgetItem, column: int) -> None:
+        if column != 0:
+            return
+        key = item.data(0, KEY_ROLE)
+        mark = NEXT_MARK[self.marks.get(key)]
+        if mark is None:
+            self.marks.pop(key, None)
+        else:
+            self.marks[key] = mark
+        self._show_marks()
+        self._edited()
+
+    def _edited(self) -> None:
+        if self.scene() is not None:
+            self.scene().text_edited.emit()  # bypasses the undo stack like a title edit
+
+    def blocked(self) -> tuple[list[tuple[Path, bool]], list[Path]]:
+        """(path, is folder) of what the agent must not read or edit, and the extra folders it may use."""
+        self.refresh()
+        deny: list[QTreeWidgetItem] = []
+
+        def whole(item: QTreeWidgetItem, inherited: str) -> bool:
+            """Whether the entry and everything in it is blocked; if not, its blocked parts go into deny."""
+            state = self.marks.get(item.data(0, KEY_ROLE), inherited)
+            children = [item.child(index) for index in range(item.childCount())]
+            parts = [child for child in children if whole(child, state)]
+            if state == "deny" and len(parts) == len(children):
+                for child in parts:
+                    deny.remove(child)  # the folder's rule covers them
+                deny.append(item)
+                return True
+            return False
+
+        extra = []
+        for top in self._tops():
+            if not whole(top, self._top_state(top)) and top.data(0, KEY_ROLE):
+                extra.append(Path(top.data(0, PATH_ROLE)))
+        return [(Path(item.data(0, PATH_ROLE)), bool(item.data(0, DIR_ROLE))) for item in deny], extra
+
+    def _add_folder(self) -> None:
+        views = self.scene().views() if self.scene() is not None else []
+        # The view, not the proxied widget: a dialog of that would open inside the canvas.
+        folder = QFileDialog.getExistingDirectory(views[0] if views else None, "Give access to a folder")
+        if not folder or Path(folder).as_posix() in self.folders:
+            return
+        self.folders.append(Path(folder).as_posix())
+        self.refresh()
+        self._edited()
+
+    def _remove_folder(self) -> None:
+        item = self._tree.currentItem()
+        while item is not None and item.parent() is not None:
+            item = item.parent()
+        folder = item.data(0, KEY_ROLE) if item is not None else None
+        if folder in self.folders:
+            self.folders.remove(folder)
+            self.marks = {k: v for k, v in self.marks.items() if k != folder and not k.startswith(folder + "/")}
+            self.refresh()
+            self._edited()
+
+
 def make_node(kind: str, title: str | None = None, node_id: str | None = None) -> NodeItem:
     """A new box of a kind; the class follows from the kind."""
     if kind == "decision":
         return DecisionItem("Decision" if title is None else title, node_id)
-    return NodeItem("Box" if title is None else title, node_id, kind)
+    if kind == ACCESS_KIND:
+        return FileAccessItem("File Access" if title is None else title, node_id)
+    default = "." if kind == FOLDER_KIND else "Box"  # a project folder starts as the graph's folder
+    return NodeItem(default if title is None else title, node_id, kind)
 
 
 def _anchor_from(value) -> QPointF | None:

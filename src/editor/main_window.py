@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QSettings, Qt, QTimer, QUrl, qVersion
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, QSettings, Qt, QTimer, QUrl, qVersion
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QDesktopServices, QKeySequence, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,10 +21,13 @@ from PySide6.QtWidgets import (
 from editor.claude_runner import (
     GENERATE_ARGS,
     GENERATE_PROMPT,
+    IMPORT_ARGS,
+    IMPORT_PROMPT,
     PARITY_ARGS,
     PARITY_PROMPT,
     ClaudeRunner,
     ClaudeSetup,
+    access_args,
 )
 from editor.commands import AddItemCommand, DeleteItemsCommand
 from editor.code_view import CodeView
@@ -36,7 +39,16 @@ from editor.export import (
     project_description,
     tagged_items,
 )
-from editor.items import NODE_KINDS, PARITY_MARKS, NodeItem, RegionItem, group_chain, make_node
+from editor.importer import graph_from_outline
+from editor.items import (
+    NODE_KINDS,
+    PARITY_MARKS,
+    FileAccessItem,
+    NodeItem,
+    RegionItem,
+    group_chain,
+    make_node,
+)
 from editor.scene import EditorScene
 from editor.source_map import scan
 from editor.view import EditorView
@@ -67,6 +79,7 @@ class MainWindow(QMainWindow):
         self._run_text = ""  # the description that run was given
         self._has_code = False  # whether the last scan found tagged source code
         self._has_notes = False  # whether the graph had a notes file at the last scan
+        self._root: Path | None = None  # the project folder at the last scan
         self._text_dirty = False
         self._insert_count = 0
         self._insert_pos: QPointF | None = None  # set while the canvas context menu is open
@@ -139,6 +152,9 @@ class MainWindow(QMainWindow):
 
         self._undo_stack.cleanChanged.connect(self._update_modified)
         self._scene.text_edited.connect(self._on_text_edited)
+        # A project folder node's title is the folder, and adding, removing or moving one can change which applies.
+        self._scene.text_edited.connect(self._check_root)
+        self._undo_stack.indexChanged.connect(self._check_root)
         self._scene.selectionChanged.connect(self._show_selection)
         self._scene.text_edited.connect(self._update_crumbs)
         self._scene.group_changed.connect(self._update_crumbs)
@@ -161,6 +177,7 @@ class MainWindow(QMainWindow):
         self._add_action(file_menu, "&Open...", self._open, QKeySequence.StandardKey.Open)
         self._recent_menu = file_menu.addMenu("Open &Recent")
         self._update_recent_menu()
+        self._import_action = self._add_action(file_menu, "&Import Project...", self._import_project)
         file_menu.addSeparator()
         self._add_action(file_menu, "&Save", self._save, QKeySequence.StandardKey.Save)
         self._add_action(file_menu, "Save &As...", self._save_as, "Ctrl+Shift+S")
@@ -182,7 +199,10 @@ class MainWindow(QMainWindow):
         insertable = [(key, kind) for key, kind in NODE_KINDS.items() if kind.insert]
         for number, (key, kind) in enumerate(insertable, start=1):
             insert = lambda _checked=False, key=key: self._insert_box(key)
-            self._add_action(insert_menu, f"&{number} {kind.label}", insert, f"Ctrl+{number}")
+            if number < 10:
+                self._add_action(insert_menu, f"&{number} {kind.label}", insert, f"Ctrl+{number}")
+            else:  # no digit left for a shortcut
+                self._add_action(insert_menu, kind.label, insert)
         insert = lambda _checked=False: self._insert(RegionItem(), "Add Logical Group")
         self._add_action(insert_menu, "&Logical Group", insert)
         # A pick from the menu bar is not a pointer-on-canvas insert. The menu hides before
@@ -279,6 +299,7 @@ class MainWindow(QMainWindow):
 
     def _mark_clean(self, path: Path | None) -> None:
         self._path = path
+        self._scene.base_dir = path.absolute().parent if path else None
         self._text_dirty = False
         self._undo_stack.setClean()
         self._update_modified()
@@ -345,21 +366,33 @@ class MainWindow(QMainWindow):
 
     def open_file(self, path: str | Path) -> bool:
         path = Path(path)
+        overlay = QLabel("Loading Project…", self)
+        overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        overlay.setStyleSheet("background: rgba(255, 255, 255, 210); color: #333333; font-size: 16pt;")
+        overlay.setGeometry(self.rect())
+        overlay.show()
+        # Paint it before the load blocks the event loop; user input waits until the load is done.
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         try:
-            self._scene.load_dict(json.loads(path.read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            self._show_missing_file(path)
-            self._remove_recent(path)
-            return False
-        except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{exc}")
-            self._remove_recent(path)
-            return False
-        self._mark_clean(path)
-        self._add_recent(path)
-        self._view.fit_all()
-        self._export_beside(path)
-        return True
+            try:
+                self._scene.load_dict(json.loads(path.read_text(encoding="utf-8")))
+            except FileNotFoundError:
+                overlay.hide()
+                self._show_missing_file(path)
+                self._remove_recent(path)
+                return False
+            except (OSError, ValueError) as exc:
+                overlay.hide()
+                QMessageBox.critical(self, "Open failed", f"Could not open {path}:\n{exc}")
+                self._remove_recent(path)
+                return False
+            self._mark_clean(path)  # also rescans the folder for the code pane
+            self._add_recent(path)
+            self._view.fit_all()
+            self._export_beside(path)
+            return True
+        finally:
+            overlay.deleteLater()
 
     def _show_missing_file(self, path: Path) -> None:
         message = f"{path.as_posix()} does not exist, maybe it was moved, renamed or deleted."
@@ -489,8 +522,12 @@ class MainWindow(QMainWindow):
         if (self._path is None or self.isWindowModified()) and not self._save():
             return
         description = self._path.with_suffix(EXPORT_SUFFIX)
+        root = self._scene.project_root()
+        if root is None or not root.is_dir():
+            QMessageBox.warning(self, title, f"The project folder {root} does not exist.")
+            return
         others = [
-            p.name for p in description.parent.glob(f"*{FILE_SUFFIX}")
+            p.name for p in root.glob(f"*{FILE_SUFFIX}")
             if os.path.normcase(p.name) != os.path.normcase(self._path.name)
         ]
         if generate and others:
@@ -504,12 +541,66 @@ class MainWindow(QMainWindow):
         text = project_description(self._scene.to_dict())
         self._run_path = self._path
         self._run_text = text
-        self._claude_log.setPlainText(f"{title}: {description}")
+        self._claude_log.setPlainText(f"{title}: {description} in {root}")
         self._claude_dock.show()
         self._set_claude_busy(True)
         # A generation is also told what the last check found wrong, so it can fix that.
         issues = issues_section(*self._issues()) if generate else ""
-        self._claude.start(prompt, text + issues, description.parent, [*args, *self._model_args()])
+        self._claude.start(prompt, text + issues, root, [*args, *self._access_args(), *self._model_args()])
+
+    def _access(self) -> tuple[list[tuple[Path, bool]], list[Path]]:
+        """What the file access nodes block, and the extra folders they open (FileAccessItem.blocked)."""
+        blocked, extra = [], []
+        for node in self._nodes():
+            if isinstance(node, FileAccessItem):
+                node_blocked, node_extra = node.blocked()
+                blocked += node_blocked
+                extra += [folder for folder in node_extra if folder not in extra]
+        return blocked, extra
+
+    def _access_args(self) -> list[str]:
+        """What the file access nodes allow and block, as arguments of claude."""
+        return access_args(*self._access())
+
+    def _import_project(self) -> None:
+        """Have claude read an existing source folder; the graph it finds is saved in that folder (_save_import)."""
+        start = str(self._path.parent) if self._path else ""
+        folder = QFileDialog.getExistingDirectory(self, "Import project", start)
+        if not folder:
+            return
+        folder = Path(folder)
+        target = folder / f"{folder.name or 'project'}{FILE_SUFFIX}"
+        if target.exists():
+            question = f"{target.name} already exists in that folder. Replace it with the imported graph?"
+            if QMessageBox.question(self, "Import project", question) != QMessageBox.StandardButton.Yes:
+                return
+        self._run_path, self._run_text = target, ""
+        self._claude_log.setPlainText(f"Import project: {folder}")
+        self._claude_dock.show()
+        self._set_claude_busy(True)
+        self._claude.start(IMPORT_PROMPT, "", folder, [*IMPORT_ARGS, *self._model_args()])
+
+    def _save_import(self, result: dict) -> None:
+        """Lay out the graph of an import, save it where the import was started and open it."""
+        graph, dropped = graph_from_outline(result)
+        target = self._run_path
+        try:
+            EditorScene(QUndoStack()).load_dict(graph)  # what the editor cannot open never reaches the disk
+            temporary = target.with_name(target.name + ".tmp")
+            temporary.write_text(json.dumps(graph, indent=2), encoding="utf-8")
+            os.replace(temporary, target)
+            # Notes and verdicts of an earlier graph of that name are about other ids.
+            for suffix in (NOTES_SUFFIX, ISSUES_SUFFIX):
+                target.with_suffix(suffix).unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            self._claude_log.appendPlainText(f"Could not import: {exc}")
+            return
+        skipped = f", {dropped} entries dropped" if dropped else ""
+        self._claude_log.appendPlainText(
+            f"{len(graph['nodes'])} boxes and {len(graph['edges'])} connections saved to {target}{skipped}."
+        )
+        if self._maybe_save():
+            self.open_file(target)
 
     def _nodes(self) -> list[NodeItem]:
         """The boxes of all canvases; not the cases, which are part of their decision."""
@@ -553,6 +644,8 @@ class MainWindow(QMainWindow):
             self._save_notes(result)
         if "steps" in result:
             self._show_parity(result)
+        if "nodes" in result:
+            self._save_import(result)
 
     def _save_notes(self, result: dict) -> None:
         """Keep how each note was realized beside the graph, replacing the last generation's."""
@@ -607,12 +700,22 @@ class MainWindow(QMainWindow):
     def _set_claude_busy(self, busy: bool) -> None:
         self._generate_action.setEnabled(not busy)
         self._parity_action.setEnabled(not busy)
+        self._import_action.setEnabled(not busy)
         self._stop_action.setEnabled(busy)
 
+    def _check_root(self, *_) -> None:
+        if self._scene.project_root() != self._root:
+            self._update_code_view()
+
     def _update_code_view(self, *_) -> None:
-        """Read the folder's source code again and show it; the pane stays open while there is any."""
-        folder = self._path.parent if self._path else None
-        files = scan(folder) if folder else []
+        """Read the source code a generation may touch again and show it; the pane stays open while there is any."""
+        folder = self._root = self._scene.project_root()
+        for node in self._nodes():
+            if isinstance(node, FileAccessItem):
+                node.refresh(force=True)  # files may have come or gone
+        # The same folders a generation gets: the project folder and the extra ones, minus what is blocked.
+        blocked, extra = self._access()
+        files = scan(([folder] if folder else []) + extra, {path for path, _ in blocked})
         self._code_view.set_files(folder, files)
         self._has_code = bool(files)
         self._has_notes = bool(self._path) and self._path.with_suffix(NOTES_SUFFIX).is_file()

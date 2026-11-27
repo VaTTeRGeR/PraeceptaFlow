@@ -107,10 +107,10 @@ class SetCasesCommand(QUndoCommand):
 
 
 class SetGeometryCommand(QUndoCommand):
-    """Resizes a logical group; a geometry is its (position, size)."""
+    """Resizes a logical group or a file access node; a geometry is its (position, size)."""
 
-    def __init__(self, region: RegionItem, old: tuple[QPointF, QSizeF], new: tuple[QPointF, QSizeF]):
-        super().__init__("Resize Logical Group")
+    def __init__(self, region, old: tuple[QPointF, QSizeF], new: tuple[QPointF, QSizeF], text: str = "Resize Logical Group"):
+        super().__init__(text)
         self._region = region
         self._old = old
         self._new = new

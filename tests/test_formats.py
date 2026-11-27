@@ -3,12 +3,13 @@
 Run with: .venv\\Scripts\\python.exe tests\\test_formats.py
 """
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from editor.export import issues_section, project_description, tagged_items
-from editor.source_map import tag_sections
+from editor.source_map import scan, tag_sections
 
 
 def node(node_id: str, kind: str, y: float, title: str, **more) -> dict:
@@ -149,8 +150,21 @@ def test_tag_sections() -> None:
     assert sorted(tag_sections(nested)) == [("11111111", 0, 5), ("aaaaaaaa", 2, 4)]
 
 
+def test_scan() -> None:
+    """Several folders, a folder inside another listed once, blocked files and folders left out."""
+    with tempfile.TemporaryDirectory() as temp:
+        root, extra = Path(temp, "project"), Path(temp, "extra")
+        for path in ("project/a.py", "project/sub/b.py", "project/blocked/c.py", "project/d.py", "extra/e.py"):
+            Path(temp, path).parent.mkdir(parents=True, exist_ok=True)
+            Path(temp, path).write_text("# [aaaaaaaa] Step\nx = 1\n# [aaaaaaaa] end\n", encoding="utf-8")
+        found = scan([root, extra, root / "sub"], {root / "blocked", root / "d.py"})
+        names = [path.relative_to(temp).as_posix() for path, _, _ in found]
+        assert names == ["project/a.py", "project/sub/b.py", "extra/e.py"], names
+
+
 if __name__ == "__main__":
     test_project_description()
     test_decision_group_region()
     test_tag_sections()
+    test_scan()
     print("ok")

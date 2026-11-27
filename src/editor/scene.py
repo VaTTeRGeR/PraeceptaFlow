@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPen, QUndoStack
@@ -14,6 +15,7 @@ from editor.commands import (
 )
 from editor.items import (
     EDGE_COLOR,
+    FOLDER_KIND,
     GROUP_KIND,
     CaseItem,
     CircleButton,
@@ -50,6 +52,20 @@ class EditorScene(QGraphicsScene):
         self._drag_anchor: QPointF | None = None
         self._drag_line: QGraphicsLineItem | None = None
         self._press_positions: list[tuple[QGraphicsItem, QPointF]] = []
+        self.base_dir: Path | None = None  # the folder of the saved graph, set by MainWindow
+
+    def project_root(self) -> Path | None:
+        """The folder the claude runs work in: the top-most project folder node's, else the graph's folder."""
+        folders = [item for item in self.items() if isinstance(item, NodeItem) and item.kind_key == FOLDER_KIND]
+        if not folders:
+            return self.base_dir
+        text = min(folders, key=lambda node: (node.scenePos().y(), node.scenePos().x())).title.strip()
+        path = Path(text or ".").expanduser()
+        if not path.is_absolute():
+            if self.base_dir is None:
+                return None  # relative to a graph that was never saved
+            path = self.base_dir / path
+        return path.resolve()
 
     # --- items -----------------------------------------------------------
 
@@ -88,8 +104,9 @@ class EditorScene(QGraphicsScene):
         self._undo_stack.push(SetCasesCommand(decision, old, new, text))
         self._undo_stack.endMacro()
 
-    def resize_region(self, region: RegionItem, old, new) -> None:
-        self._undo_stack.push(SetGeometryCommand(region, old, new))
+    def resize_region(self, region, old, new, text: str = "Resize Logical Group") -> None:
+        """Push the resize of a logical group or a file access node."""
+        self._undo_stack.push(SetGeometryCommand(region, old, new, text))
 
     def enter_group(self, group: NodeItem | None) -> None:
         """Show the sub-canvas of a group, or the main canvas for None."""
@@ -217,8 +234,8 @@ class EditorScene(QGraphicsScene):
             moving = [
                 item
                 for item in self.selectedItems()
-                # A logical group being resized changes its position too, as part of the resize command.
-                if isinstance(item, NodeItem) or (isinstance(item, RegionItem) and not item.resizing)
+                # An item being resized changes its position too, as part of the resize command.
+                if isinstance(item, (NodeItem, RegionItem)) and not item.resizing
             ]
             for item in list(moving):
                 if isinstance(item, RegionItem):
